@@ -75,11 +75,20 @@ defmodule GenStageTest do
       {:noreply, [], pid}
     end
 
+    # Stop counting at @limit. Otherwise every pipeline keeps flooding
+    # the test process until the test ends, and under load the test
+    # process can miss its assert_receive timeouts.
+    @limit 10_000
+
+    def handle_demand(demand, counter) when demand > 0 and counter >= @limit do
+      {:noreply, [], counter}
+    end
+
     def handle_demand(demand, counter) when demand > 0 do
       # If the counter is 3 and we ask for 2 items, we will
       # emit the items 3 and 4, and set the state to 5.
-      events = Enum.to_list(counter..(counter + demand - 1))
-      {:noreply, events, counter + demand}
+      last = min(counter + demand, @limit) - 1
+      {:noreply, Enum.to_list(counter..last), last + 1}
     end
   end
 
@@ -310,7 +319,8 @@ defmodule GenStageTest do
     end
 
     def format_discarded(discarded, %{log_discarded: log_discarded}) do
-      :error_logger.info_msg("DiscardedBufferLogger has discarded ~tp events from buffer", [
+      :error_logger.info_msg("DiscardedBufferLogger ~tp has discarded ~tp events from buffer", [
+        self(),
         discarded
       ])
 
@@ -593,7 +603,12 @@ defmodule GenStageTest do
       assert_receive {:postponed, [6, 7]}
       assert_receive {:postponed, [8, 9]}
       refute_received {:sleep, [2, 3]}
-      refute_received {:postponed, [10, 11]}
+
+      # Postponer reduces the downstream demand only when it emits, which it does
+      # later via a message to itself. Events that the producer sent for the asks
+      # after [0, 1] to [6, 7] can arrive before {:postponed, [8, 9]} and are then
+      # handled, but nothing after [16, 17] is.
+      refute_receive {:postponed, [18, 19]}
     end
 
     test "keeps emitting events even when discarded" do
@@ -874,7 +889,8 @@ defmodule GenStageTest do
           DiscardedBufferLogger.sync_queue(producer, [:a, :b, :c, :d, :e, :f, :g, :h])
         end)
 
-      assert log =~ "DiscardedBufferLogger has discarded 3 events from buffer"
+      assert log =~
+               "DiscardedBufferLogger #{inspect(producer)} has discarded 3 events from buffer"
 
       log =
         capture_log(fn ->
@@ -884,7 +900,8 @@ defmodule GenStageTest do
           assert_receive {:consumed, [:e]}
         end)
 
-      assert log == ""
+      # Other async tests may log at the same time, so only check for logs of this producer.
+      refute log =~ inspect(producer)
     end
 
     test "format_discarded can allow printing the default log when items are discarded" do
@@ -907,7 +924,8 @@ defmodule GenStageTest do
           assert_receive {:consumed, [:a, :b, :c, :d, :e]}
         end)
 
-      assert log == ""
+      # Other async tests may log at the same time, so only check for logs of this producer.
+      refute log =~ inspect(producer)
     end
 
     test "format_discarded can prevent printing the default log when items are discarded" do
@@ -931,7 +949,8 @@ defmodule GenStageTest do
           assert_receive {:consumed, [:a, :b, :c, :d, :e]}
         end)
 
-      assert log == ""
+      # Other async tests may log at the same time, so only check for logs of this producer.
+      refute log =~ inspect(producer)
     end
 
     test "returns the correct buffer count when polled" do
@@ -1391,7 +1410,10 @@ defmodule GenStageTest do
       assert_receive {:producer_subscribed, {^consumer, ^ref}}
       Process.unlink(consumer)
       Process.exit(consumer, :kill)
-      assert_receive {:producer_cancelled, {^consumer, ^ref}, {:down, :killed}}
+
+      # The kill signal can reach the consumer before the monitor of the producer does.
+      assert_receive {:producer_cancelled, {^consumer, ^ref}, {:down, reason}}
+                     when reason in [:killed, :noproc]
     end
 
     test "handle_call/3 sends events before reply" do
