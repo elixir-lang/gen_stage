@@ -825,9 +825,10 @@ defmodule GenStageTest do
       assert GenStage.demand(producer) == :forward
       assert {{[], []}, 0, _} = :sys.get_state(producer).buffer
 
-      # Each consumer receives all events in order
-      assert_receive {:consumed, [1, 2, 3, 4]}
-      assert_receive {:consumed, [1, 2, 3, 4]}
+      assert_receive {:consumed, [1]}
+      assert_receive {:consumed, [2]}
+      assert_receive {:consumed, [3]}
+      assert_receive {:consumed, [4]}
     end
 
     test "accumulates asks, so buffered events and infos keep their order" do
@@ -883,7 +884,9 @@ defmodule GenStageTest do
 
       GenStage.demand(producer, :forward)
       assert_receive {:consumed, events}
-      assert events == [1, 2]
+      assert events == [1]
+      assert_receive {:consumed, events}
+      assert events == [2]
     end
 
     test "delivers infos after accumulated events" do
@@ -899,6 +902,90 @@ defmodule GenStageTest do
       GenStage.demand(producer, :forward)
       assert_receive {:consumed, [1]}
       assert_receive :after_1
+    end
+
+    test "accumulates asks, so accumulated events do not overflow the buffer" do
+      {:ok, producer} = Counter.start_link({:producer, self(), buffer_size: 1})
+
+      # A consumer asks for two events and leaves
+      {:ok, consumer} = Forwarder.start({:consumer, self()})
+      {:ok, _} = GenStage.sync_subscribe(consumer, to: producer, max_demand: 2, min_demand: 0)
+      assert_receive {:consumer_subscribed, _}
+      :ok = GenStage.stop(consumer)
+      assert_receive {:producer_cancelled, _, _}
+
+      # The events it asked for are accumulated
+      GenStage.demand(producer, :accumulate)
+      Counter.sync_queue(producer, [1])
+      Counter.sync_queue(producer, [2])
+
+      {:ok, consumer} = Forwarder.start_link({:consumer, self()})
+      {:ok, _} = GenStage.sync_subscribe(consumer, to: producer, max_demand: 2, min_demand: 0)
+      assert_receive {:consumer_subscribed, _}
+
+      log = capture_log(fn -> GenStage.demand(producer, :forward) end)
+      refute log =~ "discarded"
+      assert_receive {:consumed, [1]}
+      assert_receive {:consumed, [2]}
+    end
+
+    test "delivers accumulated events before the ones emitted on handle_demand" do
+      {:ok, producer} = Counter.start_link({:producer, 0, demand: :accumulate})
+
+      {:ok, consumer} = Forwarder.start_link({:consumer, self()})
+      {:ok, _} = GenStage.sync_subscribe(consumer, to: producer, max_demand: 3, min_demand: 0)
+      assert_receive {:consumer_subscribed, _}
+      Counter.sync_queue(producer, [:a])
+
+      GenStage.demand(producer, :forward)
+      assert_receive {:consumed, events}
+      assert events == [:a]
+      assert_receive {:consumed, events}
+      assert events == [0, 1]
+    end
+
+    test "delivers buffered events on cancellations while accumulating with broadcast" do
+      {:ok, producer} =
+        Counter.start_link({:producer, self(), dispatcher: GenStage.BroadcastDispatcher})
+
+      {:ok, consumer1} = Forwarder.start_link({:consumer, self()})
+      {:ok, _} = GenStage.sync_subscribe(consumer1, to: producer, max_demand: 2, min_demand: 0)
+      assert_receive {:consumer_subscribed, _}
+
+      # The other consumer does not ask, so the event is buffered
+      {:ok, consumer2} = Forwarder.start({:consumer, self()})
+
+      {:ok, _} =
+        GenStage.sync_subscribe(consumer2,
+          to: producer,
+          cancel: :temporary,
+          consumer_demand: :manual
+        )
+
+      assert_receive {:consumer_subscribed, _}
+      Counter.sync_queue(producer, [1])
+      assert GenStage.estimate_buffered_count(producer) == 1
+
+      GenStage.demand(producer, :accumulate)
+      Counter.sync_queue(producer, [2])
+      :ok = GenStage.stop(consumer2)
+      assert_receive {:producer_cancelled, _, _}
+
+      GenStage.demand(producer, :forward)
+      assert_receive {:consumed, events}
+      assert events == [1]
+      assert_receive {:consumed, events}
+      assert events == [2]
+    end
+
+    test "delivers infos right away when only demand is accumulated" do
+      {:ok, producer} = Counter.start_link({:producer, self(), demand: :accumulate})
+      {:ok, consumer} = Forwarder.start_link({:consumer, self()})
+      {:ok, _} = GenStage.sync_subscribe(consumer, to: producer, max_demand: 1, min_demand: 0)
+      assert_receive {:consumer_subscribed, _}
+
+      :ok = GenStage.sync_info(producer, :now)
+      assert_receive :now
     end
 
     test "discards accumulated asks of consumers that cancelled" do
