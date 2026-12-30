@@ -2365,12 +2365,14 @@ defmodule GenStage do
 
   defp handle_dispatcher_result({:ok, counter, dispatcher_state}, stage) do
     case stage do
-      %{type: :producer_consumer, events: {queue, demand}} ->
-        counter = demand + counter
-        stage = %{stage | dispatcher_state: dispatcher_state, events: {queue, counter}}
-        {:ok, _, stage} = take_from_buffer(counter, stage)
-        %{events: {queue, counter}} = stage
-        take_pc_events(queue, counter, stage)
+      %{type: :producer_consumer} ->
+        # Similar to producers, we take from the buffer first
+        # and only the remaining counter becomes new demand.
+        {:ok, counter, stage} =
+          take_from_buffer(counter, %{stage | dispatcher_state: dispatcher_state})
+
+        %{events: {queue, demand}} = stage
+        take_pc_events(queue, demand + counter, stage)
 
       %{} ->
         take_from_buffer_or_handle_demand(counter, %{stage | dispatcher_state: dispatcher_state})
@@ -2408,21 +2410,22 @@ defmodule GenStage do
     stage
   end
 
+  # Events emitted by producer consumers consume their demand,
+  # regardless if they are delivered or buffered, as buffered
+  # events are taken from the buffer on future demand.
+  defp dispatch_events(events, length, %{type: :producer_consumer} = stage) do
+    %{events: {queue, demand}} = stage
+    dispatch_to_dispatcher(events, length, %{stage | events: {queue, max(demand - length, 0)}})
+  end
+
   defp dispatch_events(events, length, stage) do
+    dispatch_to_dispatcher(events, length, stage)
+  end
+
+  defp dispatch_to_dispatcher(events, length, stage) do
     %{dispatcher_mod: dispatcher_mod, dispatcher_state: dispatcher_state} = stage
     {:ok, events, dispatcher_state} = dispatcher_mod.dispatch(events, length, dispatcher_state)
-
-    stage =
-      case stage do
-        %{type: :producer_consumer, events: {queue, demand}} ->
-          demand = demand - (length - length(events))
-          %{stage | dispatcher_state: dispatcher_state, events: {queue, max(demand, 0)}}
-
-        %{} ->
-          %{stage | dispatcher_state: dispatcher_state}
-      end
-
-    buffer_events(events, stage)
+    buffer_events(events, %{stage | dispatcher_state: dispatcher_state})
   end
 
   defp take_from_buffer(counter, %{buffer: buffer} = stage) do
@@ -2433,10 +2436,19 @@ defmodule GenStage do
       {:ok, buffer, new_counter, temps, perms} ->
         # Update the buffer because dispatch events may
         # trigger more events to be buffered.
-        stage = dispatch_events(temps, counter - new_counter, %{stage | buffer: buffer})
+        stage = dispatch_buffered(temps, counter - new_counter, %{stage | buffer: buffer})
         stage = :lists.foldl(&dispatch_info/2, stage, perms)
         take_from_buffer(new_counter, stage)
     end
+  end
+
+  # Buffered events of producer consumers already consumed demand
+  defp dispatch_buffered(events, length, %{type: :producer_consumer} = stage) do
+    dispatch_to_dispatcher(events, length, stage)
+  end
+
+  defp dispatch_buffered(events, length, stage) do
+    dispatch_events(events, length, stage)
   end
 
   defp buffer_events([], stage) do
@@ -2765,9 +2777,8 @@ defmodule GenStage do
   end
 
   # It is OK to send more events than the consumer has
-  # asked (counter < 0) because those will always be buffered.
-  # Once we have taken from the buffer, the event queue will
-  # be adjusted again.
+  # asked (counter < 0) because those will always be buffered
+  # and taken from the buffer on future demand.
   defp take_pc_events(queue, counter, stage) do
     {:noreply, %{stage | events: {queue, counter}}}
   end

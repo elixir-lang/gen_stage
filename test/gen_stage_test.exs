@@ -483,6 +483,66 @@ defmodule GenStageTest do
   end
 
   describe "producer-producer_consumer-consumer demand" do
+    test "buffered events are delivered in order after consumer cancels" do
+      {:ok, producer} = Counter.start_link({:producer, self()})
+
+      {:ok, doubler} =
+        Doubler.start_link(
+          {:producer_consumer, self(), subscribe_to: [{producer, max_demand: 2, min_demand: 0}]}
+        )
+
+      # A consumer asks for two events and leaves
+      {:ok, consumer} = Forwarder.start({:consumer, self()})
+      {:ok, _} = GenStage.sync_subscribe(consumer, to: doubler, max_demand: 2, min_demand: 0)
+      assert_receive {:consumer_subscribed, _}
+      :ok = GenStage.stop(consumer)
+      assert_receive {:producer_consumer_cancelled, _, _}
+
+      # Four events are emitted and buffered
+      Counter.sync_queue(producer, [1, 2])
+      assert_receive {:producer_consumed, [1, 2]}
+      assert GenStage.estimate_buffered_count(doubler) == 4
+
+      {:ok, consumer} = Forwarder.start_link({:consumer, self()})
+      {:ok, _} = GenStage.sync_subscribe(consumer, to: doubler, max_demand: 2, min_demand: 0)
+      assert_receive {:consumed, events}
+      assert events == [1, 1]
+      assert_receive {:consumed, events}
+      assert events == [2, 2]
+    end
+
+    test "does not process events beyond the demand of consumers that cancelled" do
+      {:ok, producer} = Counter.start_link({:producer, self()})
+
+      {:ok, doubler} =
+        Doubler.start_link(
+          {:producer_consumer, self(), subscribe_to: [{producer, max_demand: 1}]}
+        )
+
+      # A consumer asks for two events and leaves
+      {:ok, consumer} = Forwarder.start({:consumer, self()})
+      {:ok, _} = GenStage.sync_subscribe(consumer, to: doubler, max_demand: 2, min_demand: 0)
+      assert_receive {:consumer_subscribed, _}
+      :ok = GenStage.stop(consumer)
+      assert_receive {:producer_consumer_cancelled, _, _}
+
+      # The first event satisfies its demand, the others are not processed
+      Counter.sync_queue(producer, [1, 2, 3])
+      assert_receive {:producer_consumed, [1]}
+      refute_receive {:producer_consumed, _}
+      assert GenStage.estimate_buffered_count(doubler) == 2
+
+      # Until another consumer asks
+      {:ok, consumer} = Forwarder.start_link({:consumer, self()})
+      {:ok, _} = GenStage.sync_subscribe(consumer, to: doubler, max_demand: 2, min_demand: 0)
+      assert_receive {:consumed, events}
+      assert events == [1, 1]
+      assert_receive {:consumed, events}
+      assert events == [2, 2]
+      assert_receive {:consumed, events}
+      assert events == [3, 3]
+    end
+
     test "with 80% min demand with init subscription" do
       {:ok, producer} = Counter.start_link({:producer, 0})
 
