@@ -109,13 +109,15 @@ defmodule GenStage.BroadcastDispatcher do
   end
 
   @doc false
-  def dispatch(events, _length, {demands, 0, requested, subscribed_processes}) do
-    {:ok, events, {demands, 0, requested, subscribed_processes}}
+  # Events that are not delivered are buffered by the stage and will be
+  # taken from the buffer on future demand, so all events reduce the
+  # requested count, regardless if they are delivered or not.
+  def dispatch(events, length, {demands, 0, requested, subscribed_processes}) do
+    {:ok, events, {demands, 0, max(requested - length, 0), subscribed_processes}}
   end
 
   def dispatch(events, length, {demands, waiting, requested, subscribed_processes}) do
-    {deliver_now, deliver_later, waiting, deliver_now_count} =
-      split_events(events, length, waiting)
+    {deliver_now, deliver_later, waiting} = split_events(events, length, waiting)
 
     for {_, pid, ref, selector} <- demands do
       selected =
@@ -132,7 +134,7 @@ defmodule GenStage.BroadcastDispatcher do
       :ok
     end
 
-    {:ok, deliver_later, {demands, waiting, requested - deliver_now_count, subscribed_processes}}
+    {:ok, deliver_later, {demands, waiting, max(requested - length, 0), subscribed_processes}}
   end
 
   defp filter_and_count(messages, nil) do
@@ -175,12 +177,12 @@ defmodule GenStage.BroadcastDispatcher do
     do: demands |> Enum.reduce(acc, fn {val, _, _, _}, acc -> min(val, acc) end) |> max(0)
 
   defp split_events(events, length, counter) when length <= counter do
-    {events, [], counter - length, length}
+    {events, [], counter - length}
   end
 
   defp split_events(events, _length, counter) do
     {now, later} = Enum.split(events, counter)
-    {now, later, 0, counter}
+    {now, later, 0}
   end
 
   defp sync_demands(demands, waiting, requested) do

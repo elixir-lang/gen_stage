@@ -9,7 +9,7 @@ defmodule GenStage.DemandDispatcherTest do
   defp dispatcher(opts) do
     shuffle_demand = Keyword.get(opts, :shuffle_demands_on_first_dispatch, false)
     max_demand = Keyword.get(opts, :max_demand)
-    {:ok, {[], 0, ^max_demand, ^shuffle_demand} = state} = D.init(opts)
+    {:ok, {[], 0, 0, ^max_demand, ^shuffle_demand} = state} = D.init(opts)
     state
   end
 
@@ -19,10 +19,10 @@ defmodule GenStage.DemandDispatcherTest do
     disp = dispatcher([])
 
     {:ok, 0, disp} = D.subscribe([], {pid, ref}, disp)
-    assert disp == {[{0, pid, ref}], 0, nil, @default_shuffle_flag}
+    assert disp == {[{0, pid, ref}], 0, 0, nil, @default_shuffle_flag}
 
     {:ok, 0, disp} = D.cancel({pid, ref}, disp)
-    assert disp == {[], 0, nil, @default_shuffle_flag}
+    assert disp == {[], 0, 0, nil, @default_shuffle_flag}
   end
 
   test "subscribes, asks and cancels" do
@@ -32,30 +32,69 @@ defmodule GenStage.DemandDispatcherTest do
 
     # Subscribe, ask and cancel and leave some demand
     {:ok, 0, disp} = D.subscribe([], {pid, ref}, disp)
-    assert disp == {[{0, pid, ref}], 0, nil, @default_shuffle_flag}
+    assert disp == {[{0, pid, ref}], 0, 0, nil, @default_shuffle_flag}
 
     {:ok, 10, disp} = D.ask(10, {pid, ref}, disp)
-    assert disp == {[{10, pid, ref}], 0, 10, @default_shuffle_flag}
+    assert disp == {[{10, pid, ref}], 0, 0, 10, @default_shuffle_flag}
 
     {:ok, 0, disp} = D.cancel({pid, ref}, disp)
-    assert disp == {[], 10, 10, @default_shuffle_flag}
+    assert disp == {[], 10, 0, 10, @default_shuffle_flag}
 
     # Subscribe, ask and cancel and leave the same demand
     {:ok, 0, disp} = D.subscribe([], {pid, ref}, disp)
-    assert disp == {[{0, pid, ref}], 10, 10, @default_shuffle_flag}
+    assert disp == {[{0, pid, ref}], 10, 0, 10, @default_shuffle_flag}
 
     {:ok, 0, disp} = D.ask(5, {pid, ref}, disp)
-    assert disp == {[{5, pid, ref}], 5, 10, @default_shuffle_flag}
+    assert disp == {[{5, pid, ref}], 5, 0, 10, @default_shuffle_flag}
 
     {:ok, 0, disp} = D.cancel({pid, ref}, disp)
-    assert disp == {[], 10, 10, @default_shuffle_flag}
+    assert disp == {[], 10, 0, 10, @default_shuffle_flag}
 
     # Now attempt to dispatch with no consumers
     {:ok, [:a, :b, :c], disp} = D.dispatch([:a, :b, :c], 3, disp)
-    assert disp == {[], 7, 10, @default_shuffle_flag}
+    assert disp == {[], 7, 3, 10, @default_shuffle_flag}
 
     {:ok, _, disp} = D.dispatch(Enum.to_list(1..10), 10, disp)
-    assert disp == {[], 0, 10, @default_shuffle_flag}
+    assert disp == {[], 0, 10, 10, @default_shuffle_flag}
+
+    # Buffered events are asked for again
+    {:ok, 0, disp} = D.subscribe([], {pid, ref}, disp)
+    {:ok, 5, disp} = D.ask(5, {pid, ref}, disp)
+    assert disp == {[{5, pid, ref}], 0, 5, 10, @default_shuffle_flag}
+  end
+
+  test "subscribes, asks, cancels, and asks buffered events before pending ones" do
+    pid = self()
+    ref1 = make_ref()
+    ref2 = make_ref()
+    ref3 = make_ref()
+    disp = dispatcher([])
+
+    # Two consumers ask and cancel
+    {:ok, 0, disp} = D.subscribe([], {pid, ref1}, disp)
+    {:ok, 1, disp} = D.ask(1, {pid, ref1}, disp)
+    {:ok, 0, disp} = D.subscribe([], {pid, ref2}, disp)
+    {:ok, 1, disp} = D.ask(1, {pid, ref2}, disp)
+    {:ok, 0, disp} = D.cancel({pid, ref1}, disp)
+    {:ok, 0, disp} = D.cancel({pid, ref2}, disp)
+    assert disp == {[], 2, 0, 1, @default_shuffle_flag}
+
+    # One of the pending events arrives and is buffered
+    {:ok, [:a], disp} = D.dispatch([:a], 1, disp)
+    assert disp == {[], 1, 1, 1, @default_shuffle_flag}
+
+    # A new consumer asks, the buffered event must be asked for
+    {:ok, 0, disp} = D.subscribe([], {pid, ref3}, disp)
+    {:ok, 1, disp} = D.ask(1, {pid, ref3}, disp)
+    assert disp == {[{1, pid, ref3}], 1, 0, 1, @default_shuffle_flag}
+
+    # The stage takes it from the buffer
+    {:ok, [], disp} = D.dispatch([:a], 1, disp)
+    assert_received {:"$gen_consumer", {_, ^ref3}, [:a]}
+
+    # The next ask is satisfied by the remaining pending event
+    {:ok, 0, disp} = D.ask(1, {pid, ref3}, disp)
+    assert disp == {[{1, pid, ref3}], 0, 0, 1, @default_shuffle_flag}
   end
 
   test "subscribes twice, asks twice and cancel one" do
@@ -69,15 +108,15 @@ defmodule GenStage.DemandDispatcherTest do
     {:ok, 3, disp} = D.ask(3, {pid, ref1}, disp)
     {:ok, 0, disp} = D.subscribe([], {pid, ref2}, disp)
     {:ok, 3, disp} = D.ask(3, {pid, ref2}, disp)
-    assert disp == {[{3, pid, ref1}, {3, pid, ref2}], 0, 3, @default_shuffle_flag}
+    assert disp == {[{3, pid, ref1}, {3, pid, ref2}], 0, 0, 3, @default_shuffle_flag}
 
     # Cancel and leave some demand
     {:ok, 0, disp} = D.cancel({pid, ref1}, disp)
-    assert disp == {[{3, pid, ref2}], 3, 3, @default_shuffle_flag}
+    assert disp == {[{3, pid, ref2}], 3, 0, 3, @default_shuffle_flag}
 
     # Send events for both subscriptions
     {:ok, [:d, :e], disp} = D.dispatch([:a, :b, :c, :d, :e], 5, disp)
-    assert disp == {[{0, pid, ref2}], 1, 3, @default_shuffle_flag}
+    assert disp == {[{0, pid, ref2}], 1, 2, 3, @default_shuffle_flag}
   end
 
   test "subscribes, asks and dispatches" do
@@ -87,21 +126,21 @@ defmodule GenStage.DemandDispatcherTest do
     {:ok, 0, disp} = D.subscribe([], {pid, ref}, disp)
 
     {:ok, 3, disp} = D.ask(3, {pid, ref}, disp)
-    assert disp == {[{3, pid, ref}], 0, 3, @default_shuffle_flag}
+    assert disp == {[{3, pid, ref}], 0, 0, 3, @default_shuffle_flag}
 
     {:ok, [], disp} = D.dispatch([:a], 1, disp)
-    assert disp == {[{2, pid, ref}], 0, 3, @default_shuffle_flag}
+    assert disp == {[{2, pid, ref}], 0, 0, 3, @default_shuffle_flag}
     assert_received {:"$gen_consumer", {_, ^ref}, [:a]}
 
     {:ok, 3, disp} = D.ask(3, {pid, ref}, disp)
-    assert disp == {[{5, pid, ref}], 0, 3, @default_shuffle_flag}
+    assert disp == {[{5, pid, ref}], 0, 0, 3, @default_shuffle_flag}
 
     {:ok, [:g, :h], disp} = D.dispatch([:b, :c, :d, :e, :f, :g, :h], 7, disp)
-    assert disp == {[{0, pid, ref}], 0, 3, @default_shuffle_flag}
+    assert disp == {[{0, pid, ref}], 0, 0, 3, @default_shuffle_flag}
     assert_received {:"$gen_consumer", {_, ^ref}, [:b, :c, :d, :e, :f]}
 
     {:ok, [:i, :j], disp} = D.dispatch([:i, :j], 2, disp)
-    assert disp == {[{0, pid, ref}], 0, 3, @default_shuffle_flag}
+    assert disp == {[{0, pid, ref}], 0, 0, 3, @default_shuffle_flag}
     refute_received {:"$gen_consumer", {_, ^ref}, _}
   end
 
@@ -119,13 +158,19 @@ defmodule GenStage.DemandDispatcherTest do
     {:ok, 4, disp} = D.ask(4, {pid, ref1}, disp)
     {:ok, 2, disp} = D.ask(2, {pid, ref2}, disp)
     {:ok, 3, disp} = D.ask(3, {pid, ref3}, disp)
-    assert disp == {[{4, pid, ref1}, {3, pid, ref3}, {2, pid, ref2}], 0, 4, @default_shuffle_flag}
+
+    assert disp ==
+             {[{4, pid, ref1}, {3, pid, ref3}, {2, pid, ref2}], 0, 0, 4, @default_shuffle_flag}
 
     {:ok, 2, disp} = D.ask(2, {pid, ref3}, disp)
-    assert disp == {[{5, pid, ref3}, {4, pid, ref1}, {2, pid, ref2}], 0, 4, @default_shuffle_flag}
+
+    assert disp ==
+             {[{5, pid, ref3}, {4, pid, ref1}, {2, pid, ref2}], 0, 0, 4, @default_shuffle_flag}
 
     {:ok, 4, disp} = D.ask(4, {pid, ref2}, disp)
-    assert disp == {[{6, pid, ref2}, {5, pid, ref3}, {4, pid, ref1}], 0, 4, @default_shuffle_flag}
+
+    assert disp ==
+             {[{6, pid, ref2}, {5, pid, ref3}, {4, pid, ref1}], 0, 0, 4, @default_shuffle_flag}
   end
 
   test "subscribes, asks and dispatches to multiple consumers" do
@@ -139,7 +184,7 @@ defmodule GenStage.DemandDispatcherTest do
 
     {:ok, 3, disp} = D.ask(3, {pid, ref1}, disp)
     {:ok, 2, disp} = D.ask(2, {pid, ref2}, disp)
-    assert disp == {[{3, pid, ref1}, {2, pid, ref2}], 0, 3, @default_shuffle_flag}
+    assert disp == {[{3, pid, ref1}, {2, pid, ref2}], 0, 0, 3, @default_shuffle_flag}
 
     # One batch fits all
     {:ok, [], disp} = D.dispatch([:a, :b, :c, :d, :e], 5, disp)
@@ -148,25 +193,25 @@ defmodule GenStage.DemandDispatcherTest do
     assert_received {:"$gen_consumer", {_, ^ref2}, [:d, :e]}
 
     {:ok, [:a, :b, :c], disp} = D.dispatch([:a, :b, :c], 3, disp)
-    assert disp == {[{0, pid, ref1}, {0, pid, ref2}], 0, 3, @default_shuffle_flag}
+    assert disp == {[{0, pid, ref1}, {0, pid, ref2}], 0, 0, 3, @default_shuffle_flag}
     refute_received {:"$gen_consumer", {_, _}, _}
 
     # Two batches with left over
     {:ok, 3, disp} = D.ask(3, {pid, ref1}, disp)
     {:ok, 3, disp} = D.ask(3, {pid, ref2}, disp)
-    assert disp == {[{3, pid, ref1}, {3, pid, ref2}], 0, 3, @default_shuffle_flag}
+    assert disp == {[{3, pid, ref1}, {3, pid, ref2}], 0, 0, 3, @default_shuffle_flag}
 
     {:ok, [], disp} = D.dispatch([:a, :b], 2, disp)
-    assert disp == {[{3, pid, ref2}, {1, pid, ref1}], 0, 3, @default_shuffle_flag}
+    assert disp == {[{3, pid, ref2}, {1, pid, ref1}], 0, 0, 3, @default_shuffle_flag}
     assert_received {:"$gen_consumer", {_, ^ref1}, [:a, :b]}
 
     {:ok, [], disp} = D.dispatch([:c, :d], 2, disp)
-    assert disp == {[{1, pid, ref1}, {1, pid, ref2}], 0, 3, @default_shuffle_flag}
+    assert disp == {[{1, pid, ref1}, {1, pid, ref2}], 0, 0, 3, @default_shuffle_flag}
     assert_received {:"$gen_consumer", {_, ^ref2}, [:c, :d]}
 
     # Eliminate the left-over
     {:ok, [:g], disp} = D.dispatch([:e, :f, :g], 3, disp)
-    assert disp == {[{0, pid, ref1}, {0, pid, ref2}], 0, 3, @default_shuffle_flag}
+    assert disp == {[{0, pid, ref1}, {0, pid, ref2}], 0, 0, 3, @default_shuffle_flag}
     assert_received {:"$gen_consumer", {_, ^ref1}, [:e]}
     assert_received {:"$gen_consumer", {_, ^ref2}, [:f]}
   end
@@ -182,13 +227,13 @@ defmodule GenStage.DemandDispatcherTest do
 
     {:ok, 3, disp} = D.ask(3, {pid, ref1}, disp)
     {:ok, 2, disp} = D.ask(2, {pid, ref2}, disp)
-    assert disp == {[{3, pid, ref1}, {2, pid, ref2}], 0, 3, true}
+    assert disp == {[{3, pid, ref1}, {2, pid, ref2}], 0, 0, 3, true}
 
     # demands should be shuffled after first dispatch
     {:ok, [], disp} = D.dispatch([:a, :b, :c, :d, :e], 5, disp)
 
     # shuffled flag is reset to false after first dispatch
-    {[{0, pid, ref1_actual}, {0, pid, ref2_actual}], 0, 3, @default_shuffle_flag} = disp
+    {[{0, pid, ref1_actual}, {0, pid, ref2_actual}], 0, 0, 3, @default_shuffle_flag} = disp
 
     if ref1_actual == ref1 do
       assert ref2_actual == ref2

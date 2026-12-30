@@ -968,6 +968,64 @@ defmodule GenStageTest do
 
       assert 0 == GenStage.estimate_buffered_count(producer)
     end
+
+    test "sends buffered events after consumers cancel with pending demand" do
+      {:ok, producer} = Counter.start_link({:producer, self()})
+
+      # Two consumers ask for one event each and leave
+      consumers =
+        for _ <- 1..2 do
+          {:ok, consumer} = Forwarder.start({:consumer, self()})
+          opts = [to: producer, max_demand: 1, min_demand: 0]
+          {:ok, _} = GenStage.sync_subscribe(consumer, opts)
+          # Once subscribed, the consumer has asked for one event
+          assert_receive {:consumer_subscribed, _}
+          consumer
+        end
+
+      for consumer <- consumers do
+        :ok = GenStage.stop(consumer)
+        assert_receive {:producer_cancelled, _, _}
+      end
+
+      # One of the two events they asked for is buffered
+      Counter.sync_queue(producer, [:a])
+      assert GenStage.estimate_buffered_count(producer) == 1
+
+      {:ok, consumer} = Forwarder.start_link({:consumer, self()})
+      {:ok, _} = GenStage.sync_subscribe(consumer, to: producer, max_demand: 1, min_demand: 0)
+      assert_receive {:consumed, [:a]}
+      assert GenStage.estimate_buffered_count(producer) == 0
+
+      # The second event they asked for goes to the new consumer
+      Counter.sync_queue(producer, [:b])
+      assert_receive {:consumed, [:b]}
+    end
+
+    test "sends buffered events after consumers cancel with pending demand on broadcast" do
+      {:ok, producer} =
+        Counter.start_link({:producer, self(), dispatcher: GenStage.BroadcastDispatcher})
+
+      # A consumer asks for one event and leaves
+      {:ok, consumer} = Forwarder.start({:consumer, self()})
+      {:ok, _} = GenStage.sync_subscribe(consumer, to: producer, max_demand: 1, min_demand: 0)
+      # Once subscribed, the consumer has asked for one event
+      assert_receive {:consumer_subscribed, _}
+      :ok = GenStage.stop(consumer)
+      assert_receive {:producer_cancelled, _, _}
+
+      # The event it asked for is buffered
+      Counter.sync_queue(producer, [:a])
+      assert GenStage.estimate_buffered_count(producer) == 1
+
+      {:ok, consumer} = Forwarder.start_link({:consumer, self()})
+      {:ok, _} = GenStage.sync_subscribe(consumer, to: producer, max_demand: 1, min_demand: 0)
+      assert_receive {:consumed, [:a]}
+      assert GenStage.estimate_buffered_count(producer) == 0
+
+      Counter.sync_queue(producer, [:b])
+      assert_receive {:consumed, [:b]}
+    end
   end
 
   describe "info" do

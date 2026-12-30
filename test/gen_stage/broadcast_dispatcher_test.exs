@@ -38,7 +38,12 @@ defmodule GenStage.BroadcastDispatcherTest do
 
     # Now attempt to dispatch with no consumers
     {:ok, [1, 2, 3], disp} = D.dispatch([1, 2, 3], 3, disp)
-    assert disp == {[], 0, 10, MapSet.new()}
+    assert disp == {[], 0, 7, MapSet.new()}
+
+    # Subscribe again and the buffered events are asked for
+    {:ok, 0, disp} = D.subscribe([], {pid, ref}, disp)
+    {:ok, 3, disp} = D.ask(10, {pid, ref}, disp)
+    assert disp == {[{0, pid, ref, nil}], 10, 10, expected_subscribers}
   end
 
   test "multiple subscriptions with early demand" do
@@ -146,13 +151,13 @@ defmodule GenStage.BroadcastDispatcherTest do
     expected_subscribers = MapSet.put(expected_subscribers, pid3)
 
     assert disp ==
-             {[{0, pid3, ref3, nil}, {1, pid1, ref1, nil}, {1, pid2, ref2, nil}], 0, 1,
+             {[{0, pid3, ref3, nil}, {1, pid1, ref1, nil}, {1, pid2, ref2, nil}], 0, 0,
               expected_subscribers}
 
-    # Even out
+    # Even out, asking for both buffered events and a new one
     {:ok, 0, disp} = D.ask(2, {pid1, ref1}, disp)
     {:ok, 0, disp} = D.ask(2, {pid2, ref2}, disp)
-    {:ok, 2, disp} = D.ask(3, {pid3, ref3}, disp)
+    {:ok, 3, disp} = D.ask(3, {pid3, ref3}, disp)
     {:ok, [], disp} = D.dispatch([:d, :e, :f], 3, disp)
 
     assert disp ==

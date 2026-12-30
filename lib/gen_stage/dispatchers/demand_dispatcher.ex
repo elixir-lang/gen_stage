@@ -32,7 +32,7 @@ defmodule GenStage.DemandDispatcher do
     shuffle_demand = Keyword.get(opts, :shuffle_demands_on_first_dispatch, false)
     max_demand = Keyword.get(opts, :max_demand)
 
-    {:ok, {[], 0, max_demand, shuffle_demand}}
+    {:ok, {[], 0, 0, max_demand, shuffle_demand}}
   end
 
   @doc false
@@ -42,18 +42,27 @@ defmodule GenStage.DemandDispatcher do
   end
 
   @doc false
-  def subscribe(_opts, {pid, ref}, {demands, pending, max, shuffle_demand}) do
-    {:ok, 0, {demands ++ [{0, pid, ref}], pending, max, shuffle_demand}}
+  def subscribe(_opts, {pid, ref}, {demands, pending, buffered, max, shuffle_demand}) do
+    {:ok, 0, {demands ++ [{0, pid, ref}], pending, buffered, max, shuffle_demand}}
   end
 
   @doc false
-  def cancel({_, ref}, {demands, pending, max, shuffle_demand}) do
+  # When a consumer cancels with outstanding demand, its demand
+  # was already sent upstream, so we store it as pending and use
+  # it to satisfy the demand of future consumers.
+  #
+  # Once events for the pending demand arrive and there is no one
+  # to deliver them to, they are buffered by the stage and we move
+  # them from pending to buffered. Buffered events must be returned
+  # as demand on ask, so the stage takes them from its buffer,
+  # without sending new demand upstream.
+  def cancel({_, ref}, {demands, pending, buffered, max, shuffle_demand}) do
     {current, demands} = pop_demand(ref, demands)
-    {:ok, 0, {demands, current + pending, max, shuffle_demand}}
+    {:ok, 0, {demands, current + pending, buffered, max, shuffle_demand}}
   end
 
   @doc false
-  def ask(counter, {pid, ref}, {demands, pending, max, shuffle_demand}) do
+  def ask(counter, {pid, ref}, {demands, pending, buffered, max, shuffle_demand}) do
     max = max || counter
 
     if counter > max do
@@ -68,18 +77,22 @@ defmodule GenStage.DemandDispatcher do
     {current, demands} = pop_demand(ref, demands)
     demands = add_demand(current + counter, pid, ref, demands)
 
-    already_sent = min(pending, counter)
-    {:ok, counter - already_sent, {demands, pending - already_sent, max, shuffle_demand}}
+    # Events in the buffer are taken first, then pending demand
+    from_buffer = min(buffered, counter)
+    already_sent = min(pending, counter - from_buffer)
+    state = {demands, pending - already_sent, buffered - from_buffer, max, shuffle_demand}
+    {:ok, counter - already_sent, state}
   end
 
   @doc false
-  def dispatch(events, length, {demands, pending, max, true}) do
-    dispatch(events, length, {Enum.shuffle(demands), pending, max, false})
+  def dispatch(events, length, {demands, pending, buffered, max, true}) do
+    dispatch(events, length, {Enum.shuffle(demands), pending, buffered, max, false})
   end
 
-  def dispatch(events, length, {demands, pending, max, false}) do
+  def dispatch(events, length, {demands, pending, buffered, max, false}) do
     {events, to_buffer, demands} = dispatch_demand(events, length, demands)
-    {:ok, events, {demands, max(pending - to_buffer, 0), max, false}}
+    satisfied = min(pending, to_buffer)
+    {:ok, events, {demands, pending - satisfied, buffered + satisfied, max, false}}
   end
 
   defp dispatch_demand([], length, demands) do
