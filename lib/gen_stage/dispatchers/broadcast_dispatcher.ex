@@ -57,7 +57,7 @@ defmodule GenStage.BroadcastDispatcher do
 
   @doc false
   def init(_opts) do
-    {:ok, {[], 0, 0, MapSet.new()}}
+    {:ok, {[], 0, 0, 0, MapSet.new()}}
   end
 
   @doc false
@@ -67,7 +67,7 @@ defmodule GenStage.BroadcastDispatcher do
   end
 
   @doc false
-  def subscribe(opts, {pid, ref}, {demands, waiting, requested, subscribed_processes}) do
+  def subscribe(opts, {pid, ref}, {demands, waiting, requested, buffered, subscribed_processes}) do
     selector = validate_selector(opts)
 
     if subscribed?(subscribed_processes, pid) do
@@ -80,44 +80,47 @@ defmodule GenStage.BroadcastDispatcher do
     else
       subscribed_processes = add_subscriber(subscribed_processes, pid)
       demands = adjust_demand(-waiting, demands)
-      {:ok, 0, {add_demand(0, pid, ref, selector, demands), 0, requested, subscribed_processes}}
+      demands = add_demand(0, pid, ref, selector, demands)
+      {:ok, 0, {demands, 0, requested, buffered, subscribed_processes}}
     end
   end
 
   @doc false
-  def cancel({pid, ref}, {demands, waiting, requested, subscribed_processes}) do
+  def cancel({pid, ref}, {demands, waiting, requested, buffered, subscribed_processes}) do
     subscribed_processes = delete_subscriber(subscribed_processes, pid)
 
     case delete_demand(ref, demands) do
       [] ->
-        {:ok, 0, {[], 0, requested, subscribed_processes}}
+        {:ok, 0, {[], 0, requested, buffered, subscribed_processes}}
 
       demands ->
         # Since we may have removed the process we were waiting on,
         # cancellation may actually generate demand!
-        {demands, upstream_demand, waiting, requested} = sync_demands(demands, waiting, requested)
-        {:ok, upstream_demand, {demands, waiting, requested, subscribed_processes}}
+        sync_demands(demands, waiting, requested, buffered, subscribed_processes)
     end
   end
 
   @doc false
-  def ask(counter, {pid, ref}, {demands, waiting, requested, subscribed_processes}) do
+  def ask(counter, {pid, ref}, {demands, waiting, requested, buffered, subscribed_processes}) do
     {current, selector, demands} = pop_demand(ref, demands)
     demands = add_demand(current + counter, pid, ref, selector, demands)
-    {demands, upstream_demand, waiting, requested} = sync_demands(demands, waiting, requested)
-    {:ok, upstream_demand, {demands, waiting, requested, subscribed_processes}}
+    sync_demands(demands, waiting, requested, buffered, subscribed_processes)
   end
 
   @doc false
-  # Events that are not delivered are buffered by the stage and will be
-  # taken from the buffer on future demand, so all events reduce the
-  # requested count, regardless if they are delivered or not.
-  def dispatch(events, length, {demands, 0, requested, subscribed_processes}) do
-    {:ok, events, {demands, 0, max(requested - length, 0), subscribed_processes}}
+  # `requested` is the demand returned to the stage that was not
+  # dispatched yet. Events that are not delivered are buffered by
+  # the stage, so the ones that satisfy requested demand are moved
+  # to `buffered`, and they are returned as demand on the next ask,
+  # so the stage takes them from its buffer before asking for more.
+  def dispatch(events, length, {demands, 0, requested, buffered, subscribed_processes}) do
+    {requested, buffered} = buffer_requested(requested, buffered, length)
+    {:ok, events, {demands, 0, requested, buffered, subscribed_processes}}
   end
 
-  def dispatch(events, length, {demands, waiting, requested, subscribed_processes}) do
-    {deliver_now, deliver_later, waiting} = split_events(events, length, waiting)
+  def dispatch(events, length, {demands, waiting, requested, buffered, subscribed_processes}) do
+    {deliver_now, deliver_later, waiting, deliver_now_count} =
+      split_events(events, length, waiting)
 
     for {_, pid, ref, selector} <- demands do
       selected =
@@ -134,7 +137,14 @@ defmodule GenStage.BroadcastDispatcher do
       :ok
     end
 
-    {:ok, deliver_later, {demands, waiting, max(requested - length, 0), subscribed_processes}}
+    requested = max(requested - deliver_now_count, 0)
+    {requested, buffered} = buffer_requested(requested, buffered, length - deliver_now_count)
+    {:ok, deliver_later, {demands, waiting, requested, buffered, subscribed_processes}}
+  end
+
+  defp buffer_requested(requested, buffered, to_buffer) do
+    satisfied = min(requested, to_buffer)
+    {requested - satisfied, buffered + satisfied}
   end
 
   defp filter_and_count(messages, nil) do
@@ -177,21 +187,27 @@ defmodule GenStage.BroadcastDispatcher do
     do: demands |> Enum.reduce(acc, fn {val, _, _, _}, acc -> min(val, acc) end) |> max(0)
 
   defp split_events(events, length, counter) when length <= counter do
-    {events, [], counter - length}
+    {events, [], counter - length, length}
   end
 
   defp split_events(events, _length, counter) do
     {now, later} = Enum.split(events, counter)
-    {now, later, 0}
+    {now, later, 0, counter}
   end
 
-  defp sync_demands(demands, waiting, requested) do
+  defp sync_demands(demands, waiting, requested, buffered, subscribed_processes) do
     new_min = get_min(demands)
     demands = adjust_demand(new_min, demands)
     waiting = waiting + new_min
-    request = max(0, waiting - requested)
-    requested = requested + request
-    {demands, request, waiting, requested}
+
+    # Buffered events are asked for first, then what is not
+    # covered by the requested demand that is yet to arrive.
+    # Only the new demand may be taken from the buffer, as the
+    # previous one is already accounted for in requested.
+    from_buffer = min(buffered, new_min)
+    request = from_buffer + max(0, waiting - from_buffer - requested)
+    state = {demands, waiting, requested + request, buffered - from_buffer, subscribed_processes}
+    {:ok, request, state}
   end
 
   defp adjust_demand(0, demands) do

@@ -1026,6 +1026,32 @@ defmodule GenStageTest do
       Counter.sync_queue(producer, [:b])
       assert_receive {:consumed, [:b]}
     end
+
+    test "sends buffered events after consumers cancel with partially satisfied demand on broadcast" do
+      {:ok, producer} =
+        Counter.start_link({:producer, self(), dispatcher: GenStage.BroadcastDispatcher})
+
+      # A consumer asks for two events and leaves
+      {:ok, consumer} = Forwarder.start({:consumer, self()})
+      {:ok, _} = GenStage.sync_subscribe(consumer, to: producer, max_demand: 2, min_demand: 0)
+      # Once subscribed, the consumer has asked for two events
+      assert_receive {:consumer_subscribed, _}
+      :ok = GenStage.stop(consumer)
+      assert_receive {:producer_cancelled, _, _}
+
+      # One of the events it asked for is buffered
+      Counter.sync_queue(producer, [:a])
+      assert GenStage.estimate_buffered_count(producer) == 1
+
+      {:ok, consumer} = Forwarder.start_link({:consumer, self()})
+      {:ok, _} = GenStage.sync_subscribe(consumer, to: producer, max_demand: 1, min_demand: 0)
+      assert_receive {:consumed, [:a]}
+      assert GenStage.estimate_buffered_count(producer) == 0
+
+      # The second event it asked for goes to the new consumer
+      Counter.sync_queue(producer, [:b])
+      assert_receive {:consumed, [:b]}
+    end
   end
 
   describe "info" do
