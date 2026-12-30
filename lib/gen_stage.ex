@@ -2032,6 +2032,11 @@ defmodule GenStage do
       )
       when is_integer(counter) do
     case consumers do
+      # While accumulating, asks are only handled once demand is forwarded,
+      # so buffered and accumulated events are delivered in order.
+      %{^ref => _} when is_list(stage.events) ->
+        {:noreply, %{stage | events: [{:ask, counter, from} | stage.events]}}
+
       %{^ref => _} ->
         %{dispatcher_state: dispatcher_state} = stage
         dispatcher_callback(:ask, [counter, from, dispatcher_state], stage)
@@ -2280,8 +2285,23 @@ defmodule GenStage do
     end
   end
 
+  defp handle_accumulated_event({:ask, counter, {_, ref} = from}, stage) do
+    case stage do
+      %{consumers: %{^ref => _}, dispatcher_state: dispatcher_state} ->
+        dispatcher_callback(:ask, [counter, from, dispatcher_state], stage)
+
+      # The consumer cancelled while we were accumulating
+      %{} ->
+        {:noreply, stage}
+    end
+  end
+
   defp handle_accumulated_event({:demand, d}, stage) do
     take_from_buffer_or_handle_demand(d, stage)
+  end
+
+  defp handle_accumulated_event({:info, msg}, stage) do
+    {:noreply, buffer_or_dispatch_info(msg, stage)}
   end
 
   defp handle_accumulated_event({:dispatch, events, length}, stage) do
@@ -2379,16 +2399,23 @@ defmodule GenStage do
     end
   end
 
+  # Buffered events are only taken once demand is forwarded
+  defp take_from_buffer_or_handle_demand(counter, %{events: events} = stage)
+       when is_list(events) do
+    if counter > 0 do
+      {:noreply, %{stage | events: [{:demand, counter} | events]}}
+    else
+      {:noreply, stage}
+    end
+  end
+
   defp take_from_buffer_or_handle_demand(counter, stage) do
     case take_from_buffer(counter, stage) do
       {:ok, 0, stage} ->
         {:noreply, stage}
 
-      {:ok, counter, %{events: :forward, state: state} = stage} ->
+      {:ok, counter, %{state: state} = stage} ->
         noreply_callback(:handle_demand, [counter, state], stage)
-
-      {:ok, counter, %{events: events} = stage} when is_list(events) ->
-        {:noreply, %{stage | events: [{:demand, counter} | events]}}
     end
   end
 
@@ -2506,6 +2533,15 @@ defmodule GenStage do
       end
 
     {:reply, :ok, stage}
+  end
+
+  # If we are accumulating events, the info is delivered after them
+  defp producer_info(msg, %{type: :producer, events: events} = stage) when is_list(events) do
+    if Enum.any?(events, &match?({:dispatch, _, _}, &1)) do
+      {:reply, :ok, %{stage | events: [{:info, msg} | events]}}
+    else
+      {:reply, :ok, buffer_or_dispatch_info(msg, stage)}
+    end
   end
 
   defp producer_info(msg, %{type: :producer} = stage) do

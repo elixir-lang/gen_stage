@@ -824,10 +824,99 @@ defmodule GenStageTest do
       GenStage.demand(producer, :forward)
       assert GenStage.demand(producer) == :forward
       assert {{[], []}, 0, _} = :sys.get_state(producer).buffer
+
+      # Each consumer receives all events in order
+      assert_receive {:consumed, [1, 2, 3, 4]}
+      assert_receive {:consumed, [1, 2, 3, 4]}
+    end
+
+    test "accumulates asks, so buffered events and infos keep their order" do
+      {:ok, producer} = Counter.start_link({:producer, self()})
+      Counter.sync_queue(producer, [1])
+      :ok = GenStage.sync_info(producer, :after_1)
+      GenStage.demand(producer, :accumulate)
+
+      {:ok, consumer} = Forwarder.start_link({:consumer, self()})
+      {:ok, _} = GenStage.sync_subscribe(consumer, to: producer, max_demand: 1, min_demand: 0)
+      assert_receive {:consumer_subscribed, _}
+      refute_receive {:consumed, _}
+      refute_received :after_1
+
+      GenStage.demand(producer, :forward)
       assert_receive {:consumed, [1]}
-      assert_receive {:consumed, [2]}
-      assert_receive {:consumed, [3]}
-      assert_receive {:consumed, [4]}
+      assert_receive :after_1
+    end
+
+    test "accumulates asks, so accumulated events are delivered in order" do
+      for ask_first? <- [true, false] do
+        {:ok, producer} = Counter.start_link({:producer, self(), demand: :accumulate})
+        {:ok, consumer} = Forwarder.start_link({:consumer, self()})
+
+        subscribe = fn ->
+          {:ok, _} = GenStage.sync_subscribe(consumer, to: producer, max_demand: 1, min_demand: 0)
+          assert_receive {:consumer_subscribed, _}
+        end
+
+        if ask_first?, do: subscribe.()
+        Counter.sync_queue(producer, [1, 2, 3])
+        if not ask_first?, do: subscribe.()
+
+        GenStage.demand(producer, :forward)
+
+        for i <- 1..3 do
+          assert_receive {:consumed, events}
+          assert events == [i]
+        end
+      end
+    end
+
+    test "accumulates asks, so buffered events are delivered before accumulated ones" do
+      {:ok, producer} = Counter.start_link({:producer, self()})
+      Counter.sync_queue(producer, [1])
+      GenStage.demand(producer, :accumulate)
+      Counter.sync_queue(producer, [2])
+
+      {:ok, consumer} = Forwarder.start_link({:consumer, self()})
+      {:ok, _} = GenStage.sync_subscribe(consumer, to: producer, max_demand: 2, min_demand: 0)
+      assert_receive {:consumer_subscribed, _}
+      refute_receive {:consumed, _}
+
+      GenStage.demand(producer, :forward)
+      assert_receive {:consumed, events}
+      assert events == [1, 2]
+    end
+
+    test "delivers infos after accumulated events" do
+      {:ok, producer} = Counter.start_link({:producer, self(), demand: :accumulate})
+      Counter.sync_queue(producer, [1])
+      :ok = GenStage.sync_info(producer, :after_1)
+      refute_received :after_1
+
+      {:ok, consumer} = Forwarder.start_link({:consumer, self()})
+      {:ok, _} = GenStage.sync_subscribe(consumer, to: producer, max_demand: 1, min_demand: 0)
+      assert_receive {:consumer_subscribed, _}
+
+      GenStage.demand(producer, :forward)
+      assert_receive {:consumed, [1]}
+      assert_receive :after_1
+    end
+
+    test "discards accumulated asks of consumers that cancelled" do
+      {:ok, producer} = Counter.start_link({:producer, self(), demand: :accumulate})
+
+      {:ok, consumer} = Forwarder.start({:consumer, self()})
+      {:ok, _} = GenStage.sync_subscribe(consumer, to: producer, max_demand: 1, min_demand: 0)
+      assert_receive {:consumer_subscribed, _}
+      :ok = GenStage.stop(consumer)
+      assert_receive {:producer_cancelled, _, _}
+
+      GenStage.demand(producer, :forward)
+      Counter.sync_queue(producer, [1])
+      assert GenStage.estimate_buffered_count(producer) == 1
+
+      {:ok, consumer} = Forwarder.start_link({:consumer, self()})
+      {:ok, _} = GenStage.sync_subscribe(consumer, to: producer, max_demand: 1, min_demand: 0)
+      assert_receive {:consumed, [1]}
     end
 
     test "can be set to :accumulate via API" do
