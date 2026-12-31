@@ -13,7 +13,8 @@ defmodule GenStage.DemandDispatcher do
 
     * `:shuffle_demands_on_first_dispatch` - when `true`, shuffle the initial demands list
       which is constructed on subscription before first dispatch. It prevents overloading
-      the first consumer on first dispatch. Defaults to `false`.
+      the first consumer on first dispatch. Only consumers with the same demand are shuffled,
+      as events are still sent to the consumer with the highest demand. Defaults to `false`.
 
     * `:max_demand` - the maximum demand expected on `GenStage.ask/3`.
       Defaults to the first demand asked.
@@ -86,7 +87,10 @@ defmodule GenStage.DemandDispatcher do
 
   @doc false
   def dispatch(events, length, {demands, pending, buffered, max, true}) do
-    dispatch(events, length, {Enum.shuffle(demands), pending, buffered, max, false})
+    # Only consumers with the same demand are shuffled, as demands
+    # must be kept sorted with the highest demand first. Sorting is stable.
+    demands = demands |> Enum.shuffle() |> Enum.sort_by(&elem(&1, 0), :desc)
+    dispatch(events, length, {demands, pending, buffered, max, false})
   end
 
   def dispatch(events, length, {demands, pending, buffered, max, false}) do

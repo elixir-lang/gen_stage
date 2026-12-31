@@ -226,24 +226,37 @@ defmodule GenStage.DemandDispatcherTest do
     {:ok, 0, disp} = D.subscribe([], {pid, ref2}, disp)
 
     {:ok, 3, disp} = D.ask(3, {pid, ref1}, disp)
-    {:ok, 2, disp} = D.ask(2, {pid, ref2}, disp)
-    assert disp == {[{3, pid, ref1}, {2, pid, ref2}], 0, 0, 3, true}
+    {:ok, 3, disp} = D.ask(3, {pid, ref2}, disp)
+    assert disp == {[{3, pid, ref1}, {3, pid, ref2}], 0, 0, 3, true}
 
     # demands should be shuffled after first dispatch
-    {:ok, [], disp} = D.dispatch([:a, :b, :c, :d, :e], 5, disp)
+    {:ok, [], disp} = D.dispatch([:a, :b, :c, :d], 4, disp)
 
     # shuffled flag is reset to false after first dispatch
-    {[{0, pid, ref1_actual}, {0, pid, ref2_actual}], 0, 0, 3, @default_shuffle_flag} = disp
+    {[{2, pid, second}, {0, pid, first}], 0, 0, 3, @default_shuffle_flag} = disp
+    assert Enum.sort([first, second]) == Enum.sort([ref1, ref2])
+    assert_received {:"$gen_consumer", {_, ^first}, [:a, :b, :c]}
+    assert_received {:"$gen_consumer", {_, ^second}, [:d]}
+  end
 
-    if ref1_actual == ref1 do
-      assert ref2_actual == ref2
-      assert_received {:"$gen_consumer", {_, ^ref1}, [:a, :b, :c]}
-      assert_received {:"$gen_consumer", {_, ^ref2}, [:d, :e]}
-    else
-      assert ref1_actual == ref2
-      assert ref2_actual == ref1
-      assert_received {:"$gen_consumer", {_, ^ref2}, [:a, :b]}
-      assert_received {:"$gen_consumer", {_, ^ref1}, [:c, :d, :e]}
+  test "shuffles demands on first dispatch keeping the highest demand first" do
+    pid = self()
+
+    for _ <- 1..20 do
+      ref1 = make_ref()
+      ref2 = make_ref()
+      disp = dispatcher(shuffle_demands_on_first_dispatch: true)
+
+      # Only the second consumer has asked
+      {:ok, 0, disp} = D.subscribe([], {pid, ref1}, disp)
+      {:ok, 0, disp} = D.subscribe([], {pid, ref2}, disp)
+      {:ok, 10, disp} = D.ask(10, {pid, ref2}, disp)
+
+      {:ok, [], disp} = D.dispatch([:a], 1, disp)
+      assert_received {:"$gen_consumer", {_, ^ref2}, [:a]}
+
+      {:ok, [], _disp} = D.dispatch([:b], 1, disp)
+      assert_received {:"$gen_consumer", {_, ^ref2}, [:b]}
     end
   end
 
