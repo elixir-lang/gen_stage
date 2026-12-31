@@ -6,7 +6,10 @@ defmodule GenStage.PartitionDispatcher do
   See the ["Even distribution"](#module-even-distribution) section for
   more information.
 
-  Only one consumer is allowed per parition.
+  Only one consumer is allowed per partition. If a consumer cancels,
+  it is expected that another consumer will eventually subscribe to
+  the same partition. Events for that partition are kept until then,
+  and they satisfy the demand of the new consumer.
 
   ## Options
 
