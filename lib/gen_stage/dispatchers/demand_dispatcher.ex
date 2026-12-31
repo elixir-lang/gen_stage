@@ -16,6 +16,13 @@ defmodule GenStage.DemandDispatcher do
       the first consumer on first dispatch. Only consumers with the same demand are shuffled,
       as events are still sent to the consumer with the highest demand. Defaults to `false`.
 
+      The shuffle happens only once, on the first dispatch, even if no consumer has asked
+      for events yet, such as when events are emitted and buffered before any consumer
+      subscribes. Therefore, this option assumes no events are emitted until all consumers
+      have subscribed and asked for events. One way to guarantee this is to start the
+      producer with `demand: :accumulate` and call `GenStage.demand(producer, :forward)`
+      once all consumers are subscribed.
+
     * `:max_demand` - the maximum demand expected on `GenStage.ask/3`.
       Defaults to the first demand asked.
 
